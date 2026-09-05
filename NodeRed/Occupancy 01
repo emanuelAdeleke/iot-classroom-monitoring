@@ -1,111 +1,199 @@
 // ---------------- CONFIG ----------------
-const TIMEOUT   = 2000;
-const LOCK_TIME = 150;
+const TIMEOUT = 2200;
+const COOLDOWN = 1000;
+const RESET_HOUR = 23;
 
-// ---------------- TANDEM CONFIG ----------------
-const TANDEM_URL = "https://:HJ8EepZ2QVebshhDsCd5BQ@tandem.autodesk.com/api/v1/timeseries/models/urn:adsk.dtm:4GXQhQ9QQRCuo6s-P9h7GA/streams/AQAAABNuoxJTNUrNqdeDOu54xAYAAAAA";
+// ---------------- TANDEM URL MAP ----------------
+const TANDEM_URLS = {
+    "ROOM15": "https://:HJ8EepZ2QVebshhDsCd5BQ@tandem.autodesk.com/api/v1/timeseries/models/urn:adsk.dtm:4GXQhQ9QQRCuo6s-P9h7GA/streams/AQAAABNuoxJTNUrNqdeDOu54xAYAAAAA",
 
-// ---------------- GET TOPIC ----------------
-let parts = msg.topic.split("/");
-let room = parts[2];
+    "ROOM17": "https://:sktDVudWTFWtL9Eto1TFew@tandem.autodesk.com/api/v1/timeseries/models/urn:adsk.dtm:4GXQhQ9QQRCuo6s-P9h7GA/streams/AQAAACz4AInKaUkmkXrVDmzrLA8AAAAA",
+
+    "ROOM16": "https://:AlhsenrbQPeibO_ET6v4vg@tandem.autodesk.com/api/v1/timeseries/models/urn:adsk.dtm:4GXQhQ9QQRCuo6s-P9h7GA/streams/AQAAANi0FzEcnkN2qOtfkUff83wAAAAA"
+};
+
+// ---------------- TOPIC PARSE ----------------
+let parts = (msg.topic || "").split("/");
+
+if (parts.length < 5) return null;
+
+let room   = parts[2];
 let sensor = parts[3];
+let type   = parts[4];
 
-// ---------------- LOAD ROOMS ----------------
-let rooms = flow.get("rooms") || {};
+if (type !== "event") {
+    return null;
+}
+
+// ---------------- GLOBAL STATE ----------------
+let rooms = global.get("rooms") || {};
 
 if (!rooms[room]) {
     rooms[room] = {
-        state: "IDLE",
-        lastTime: 0,
-        lockUntil: 0,
+        queue: [],
         occupancy: 0,
         dailyEntry: 0,
         dailyExit: 0,
-        lastResetDay: (new Date()).getDate()
+        lastEventTime: 0,
+        lastResetKey: null
     };
 }
 
 let data = rooms[room];
 let now = Date.now();
-let today = (new Date()).getDate();
 
 // ---------------- DAILY RESET ----------------
-if (data.lastResetDay !== today) {
+let nowDate = new Date();
+let hour = nowDate.getHours();
+let resetKey = nowDate.toDateString() + "_" + RESET_HOUR;
+
+if (hour >= RESET_HOUR && data.lastResetKey !== resetKey) {
+
+    data.occupancy = 0;
     data.dailyEntry = 0;
     data.dailyExit = 0;
-    data.lastResetDay = today;
+    data.queue = [];
+    data.lastEventTime = 0;
+    data.lastResetKey = resetKey;
+
+    rooms[room] = data;
+    global.set("rooms", rooms);
+
+    let resetMsg = {
+        url: TANDEM_URLS[room],
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json"
+        },
+        payload: {
+            timestamp: new Date().toISOString(),
+            data: {
+                room,
+                occupancy: 0,
+                dailyEntry: 0,
+                dailyExit: 0,
+                event: "RESET"
+            }
+        }
+    };
+
+    node.warn(`RESET ${room}`);
+    return [resetMsg, null];
 }
 
-// ---------------- GLOBAL LOCK ----------------
-if (now < data.lockUntil) return null;
+// ---------------- CLEAN OLD EVENTS ----------------
+data.queue = data.queue.filter(e => (now - e.time) < TIMEOUT);
 
-// ---------------- TIMEOUT RESET ----------------
-if (now - data.lastTime > TIMEOUT) {
-    data.state = "IDLE";
+// ---------------- ADD EVENT ----------------
+data.queue.push({
+    sensor,
+    time: now
+});
+
+if (data.queue.length > 6) {
+    data.queue.shift();
 }
 
-// ---------------- STATE MACHINE ----------------
+// ---------------- WAIT FOR PAIR ----------------
+if (data.queue.length < 2) {
+    rooms[room] = data;
+    global.set("rooms", rooms);
+    return null;
+}
+
+// ---------------- COOLDOWN ----------------
+if ((now - data.lastEventTime) < COOLDOWN) {
+    node.warn("Cooldown active");
+    return null;
+}
+
+// ---------------- DETECTION ----------------
+let len = data.queue.length;
+let prev = data.queue[len - 2];
+let curr = data.queue[len - 1];
+
 let event = "NONE";
 
-// IDLE
-if (data.state === "IDLE") {
-    if (sensor === "A") {
-        data.state = "A";
-        data.lastTime = now;
-    } else if (sensor === "B") {
-        data.state = "B";
-        data.lastTime = now;
-    }
-}
-
 // ENTRY
-else if (data.state === "A" && sensor === "B") {
+if (prev.sensor === "A" && curr.sensor === "B") {
     data.occupancy++;
     data.dailyEntry++;
+    data.lastEventTime = now;
     event = "ENTRY";
-
-    data.lockUntil = now + LOCK_TIME;
-    data.state = "IDLE";
+    data.queue = [];
 }
 
 // EXIT
-else if (data.state === "B" && sensor === "A") {
-    if (data.occupancy > 0) {
-        data.occupancy--;
-        data.dailyExit++;
-        event = "EXIT";
-
-        data.lockUntil = now + LOCK_TIME;
-    }
-    data.state = "IDLE";
+else if (prev.sensor === "B" && curr.sensor === "A") {
+    data.occupancy = Math.max(0, data.occupancy - 1);
+    data.dailyExit++;
+    data.lastEventTime = now;
+    event = "EXIT";
+    data.queue = [];
 }
 
-// ---------------- AVERAGE ----------------
-let totalMoves = data.dailyEntry + data.dailyExit;
-let avgOccupancy = totalMoves ? (data.dailyEntry - data.dailyExit) / totalMoves : 0;
+// INVALID / BOUNCE HANDLING
+else {
+    node.warn(`Invalid sequence: ${prev.sensor} -> ${curr.sensor}`);
+
+    // Keep latest event only
+    data.queue = [curr];
+
+    rooms[room] = data;
+    global.set("rooms", rooms);
+
+    return null;
+}
 
 // ---------------- SAVE ----------------
-data.lastTime = now;
 rooms[room] = data;
-flow.set("rooms", rooms);
+global.set("rooms", rooms);
 
-// ---------------- PREPARE TANDEM REQUEST ----------------
-msg.method = "POST";
-msg.url = TANDEM_URL;
+// ---------------- GLOBAL EXPORT ----------------
+let roomNumber = room.replace("ROOM", "").padStart(3, "0");
 
-msg.headers = {
-    "Content-Type": "application/json"
+global.set("occupancy_" + roomNumber, data.occupancy);
+global.set("occupancy_map", rooms);
+
+// ---------------- TANDEM OUTPUT ----------------
+let msg1 = {
+    url: TANDEM_URLS[room],
+    method: "POST",
+    headers: {
+        "Content-Type": "application/json"
+    },
+    payload: {
+        timestamp: new Date().toISOString(),
+        data: {
+            room,
+            occupancy: data.occupancy,
+            dailyEntry: data.dailyEntry,
+            dailyExit: data.dailyExit,
+            event
+        }
+    }
 };
 
-msg.payload = {
-    timestamp: new Date().toISOString(),
-    data: {
-        room: room,
+// ---------------- MQTT OUTPUT ----------------
+let msg2 = {
+    topic: `WWH/${roomNumber}/env/device-03`,
+    payload: {
         occupancy: data.occupancy,
         dailyEntry: data.dailyEntry,
         dailyExit: data.dailyExit,
-        averageOccupancy: Number(avgOccupancy.toFixed(2))
+        event
     }
 };
 
-return msg;
+// ---------------- DEBUG ----------------
+node.warn({
+    room,
+    sensor,
+    event,
+    occupancy: data.occupancy,
+    dailyEntry: data.dailyEntry,
+    dailyExit: data.dailyExit
+});
+
+// ---------------- RETURN ----------------
+return [msg1, msg2];
