@@ -1,0 +1,333 @@
+// ----- DIGITAL TWIN KPI + ALERT + TANDEM + EMAIL SYSTEM -----
+
+let input = msg.payload || {};
+const now = Date.now();
+
+function clean(v) {
+    const n = Number(v);
+    return isNaN(n) ? null : n;
+}
+
+// ======================================================
+// SAFE PARSE
+// ======================================================
+if (typeof input === "string") {
+    try {
+        input = JSON.parse(input);
+    } catch {
+        return null;
+    }
+}
+
+// ======================================================
+// TOPIC PARSE
+// ======================================================
+const topicParts = (msg.topic || "").split('/');
+const classroomNumber = topicParts[1] || "unknown";
+const deviceNumber = topicParts[3] || "device-01";
+const deviceKey = `${classroomNumber}_${deviceNumber}`;
+
+// SENSOR VALUES
+// ======================================================
+let T = clean(input.temp_c);
+let RH = clean(input.humidity);
+let C = clean(input.eco2 ?? input.eco2_ppm);
+let AQI = clean(input.aqi);
+
+let TVOC = clean(
+    input.tvoc ??
+    input.tvoc_ppb ??
+    input.tvoc_ppm ??
+    input.voc ??
+    input.TVOC
+);
+
+// =====================================
+// Get latest PM readings from PM flow
+// =====================================
+let pmData = flow.get("pmData") || {};
+
+let PM1 = clean(pmData.pm1);
+let PM25 = clean(pmData.pm25);
+let PM10 = clean(pmData.pm10);
+
+let PM_KPI = clean(pmData.PM_KPI);
+let AirQuality = pmData.airQuality || "Unknown";
+
+let T_f = (T !== null) ? (T * 9 / 5) + 32 : null;
+
+// ======================================================
+// TANDEM URL MAP
+// ======================================================
+const urlMap = {
+    "016_device-02": "https://:AlhsenrbQPeibO_ET6v4vg@tandem.autodesk.com/api/v1/timeseries/models/urn:adsk.dtm:4GXQhQ9QQRCuo6s-P9h7GA/streams/AQAAANi0FzEcnkN2qOtfkUff83wAAAAA",
+    "017_device-03": "https://:sktDVudWTFWtL9Eto1TFew@tandem.autodesk.com/api/v1/timeseries/models/urn:adsk.dtm:4GXQhQ9QQRCuo6s-P9h7GA/streams/AQAAACz4AInKaUkmkXrVDmzrLA8AAAAA",
+    "015_device-01": "https://:HJ8EepZ2QVebshhDsCd5BQ@tandem.autodesk.com/api/v1/timeseries/models/urn:adsk.dtm:4GXQhQ9QQRCuo6s-P9h7GA/streams/AQAAABNuoxJTNUrNqdeDOu54xAYAAAAA",
+    "005_device-05": "https://:N6gfZ9qyRfO5T7-RXip7mA@tandem.autodesk.com/api/v1/timeseries/models/urn:adsk.dtm:4GXQhQ9QQRCuo6s-P9h7GA/streams/AQAAACDiepPeo04Wu-7edp3B_XMAAAAA",
+    "018_device-04": "https://:r2n3GOKRQJeT1jcdOhliXw@tandem.autodesk.com/api/v1/timeseries/models/urn:adsk.dtm:4GXQhQ9QQRCuo6s-P9h7GA/streams/AQAAALsc8bw2gEs0rMsOd0qf9qoAAAAA",
+    "110_device-06": "https://:2Sso4RPISK2YMxcCU7nttA@tandem.autodesk.com/api/v1/timeseries/models/urn:adsk.dtm:4GXQhQ9QQRCuo6s-P9h7GA/streams/AQAAAPnzqQwK6k1mo100Vef9j5wAAAAA",
+    "109_device-07": "https://:u4HSAo6kS9-JId4Cuq1VBQ@tandem.autodesk.com/api/v1/timeseries/models/urn:adsk.dtm:4GXQhQ9QQRCuo6s-P9h7GA/streams/AQAAAGG9pj_8Z0z5piSBlhZjhO0AAAAA",
+    "110D_device-08": "https://:FaD8Ik6lQDGWhrTu9xbBnQ@tandem.autodesk.com/api/v1/timeseries/models/urn:adsk.dtm:4GXQhQ9QQRCuo6s-P9h7GA/streams/AQAAAGEstbnoL0eeoa5iM84s1vMAAAAA",
+    "CLR111C_device-09": "https://:V0rFK0uORHaL8PrHkdMh8w@tandem.autodesk.com/api/v1/timeseries/models/urn:adsk.dtm:4GXQhQ9QQRCuo6s-P9h7GA/streams/AQAAADI_FtQePkF0kB6t2jrDeD8AAAAA",
+    "COMPLAB112B_device-10": "https://:4i7xMLisQeO4GlA9RFxsqQ@tandem.autodesk.com/api/v1/timeseries/models/urn:adsk.dtm:4GXQhQ9QQRCuo6s-P9h7GA/streams/AQAAACn1YmtZM0gnrQRgNW3dkGUAAAAA",
+    "CLR204_device-11": "https://:yFLoIugFTZyZXZZvELjPQA@tandem.autodesk.com/api/v1/timeseries/models/urn:adsk.dtm:4GXQhQ9QQRCuo6s-P9h7GA/streams/AQAAAA_qn_5JLEmnhAE_VWVzb4EAAAAA",
+    "CLR202_device-12":"https://:UkASiAAlSOG62_-Na4IWew@tandem.autodesk.com/api/v1/timeseries/models/urn:adsk.dtm:4GXQhQ9QQRCuo6s-P9h7GA/streams/AQAAALSVDTmW-kipoeNVXFmt2TkAAAAA"
+    };
+
+msg.url = urlMap[deviceKey];
+msg.method = "POST";
+
+if (!msg.url) {
+    node.warn(`No Tandem URL found for ${deviceKey}`);
+    return null;
+}
+
+// ======================================================
+// OCCUPANCY STORAGE
+// ======================================================
+let occupancyMap = context.get("occupancyMap") || {};
+let O = occupancyMap[deviceKey] || 0;
+
+// ======================================================
+// SENSOR TRANSITION TRACKING
+// ======================================================
+let stateMap = context.get("stateMap") || {};
+
+let state = stateMap[deviceKey] || {
+    lastSensor: null,
+    lastTime: 0,
+    queue: []
+};
+
+const sensor = input.sensor;
+
+if (sensor) {
+
+    if (
+        state.lastSensor !== sensor ||
+        (now - state.lastTime > 1500)
+    ) {
+
+        state.lastSensor = sensor;
+        state.lastTime = now;
+
+        state.queue.push({
+            sensor,
+            time: now
+        });
+
+        if (state.queue.length > 3) {
+            state.queue.shift();
+        }
+
+        if (state.queue.length >= 2) {
+
+            let prev = state.queue[state.queue.length - 2];
+            let curr = state.queue[state.queue.length - 1];
+
+            if (prev.sensor === "A" && curr.sensor === "B") {
+                O++;
+                state.queue = [];
+                node.status({fill:"green",shape:"dot",text:`${deviceKey} ENTRY (${O})`});
+            }
+            else if (prev.sensor === "B" && curr.sensor === "A") {
+                O = Math.max(0, O - 1);
+                state.queue = [];
+                node.status({fill:"blue",shape:"dot",text:`${deviceKey} EXIT (${O})`});
+            }
+        }
+    }
+}
+
+occupancyMap[deviceKey] = O;
+context.set("occupancyMap", occupancyMap);
+
+stateMap[deviceKey] = state;
+context.set("stateMap", stateMap);
+
+// ======================================================
+// SEASON LOGIC
+// ======================================================
+let month = new Date().getMonth() + 1;
+let season = "neutral";
+
+if ([12,1,2].includes(month)) season = "winter";
+else if ([3,4,5].includes(month)) season = "spring";
+else if ([6,7,8].includes(month)) season = "summer";
+else season = "fall";
+
+let T_min, T_max;
+
+switch (season) {
+    case "winter":
+        T_min = 68; T_max = 75;
+        break;
+    case "summer":
+        T_min = 73; T_max = 79;
+        break;
+    default:
+        T_min = 70; T_max = 76;
+}
+
+// ======================================================
+// KPI CALCULATIONS
+// ======================================================
+let TCI = null;
+
+if (T_f !== null) {
+    if (T_f < T_min) TCI = Math.max(0, 1 - (T_min - T_f) / 7);
+    else if (T_f > T_max) TCI = Math.max(0, 1 - (T_f - T_max) / 7);
+    else TCI = 1;
+}
+
+let RH_opt = season === "winter" ? 40 :
+             season === "summer" ? 55 : 50;
+
+let HCI = RH !== null ? Math.max(0, 1 - Math.abs(RH - RH_opt) / 30) : null;
+let AQI_KPI = C !== null ? Math.max(0, Math.min(1, (1000 - C) / 500)) : null;
+let OSI = Math.max(0, 1 - (O / 20));
+
+let EPS =
+(TCI !== null && HCI !== null && AQI_KPI !== null && PM_KPI !== null)
+?
+(
+    (0.20 * TCI) +
+    (0.15 * HCI) +
+    (0.20 * AQI_KPI) +
+    (0.20 * PM_KPI) +
+    (0.25 * OSI)
+)
+: null;
+
+// ======================================================
+// ALERT STATUS
+// ======================================================
+let status = "NORMAL";
+
+if (EPS !== null) {
+    if (EPS < 0.2) status = "CRITICAL";
+    else if (EPS < 0.4) status = "WARNING";
+}
+
+// ======================================================
+// RATE LIMIT
+// ======================================================
+let trackerMap = context.get("trackerMap") || {};
+
+let tracker = trackerMap[deviceKey] || {
+    lastSent: 0,
+    lastOccupancy: null,
+    lastStatus: null
+};
+
+let occupancyChanged = tracker.lastOccupancy !== O;
+let statusChanged = tracker.lastStatus !== status;
+
+if (!occupancyChanged && !statusChanged && (now - tracker.lastSent < 10000)) {
+    return null;
+}
+
+tracker.lastSent = now;
+tracker.lastOccupancy = O;
+tracker.lastStatus = status;
+
+trackerMap[deviceKey] = tracker;
+context.set("trackerMap", trackerMap);
+
+// ======================================================
+// TANDEM MESSAGE
+// ======================================================
+let tandemMsg = {
+    payload: {
+        device: `classroom${classroomNumber}_${deviceNumber}`,
+        timestamp: now,
+        telemetry: {
+    temp_c: T,
+    temp_f: T_f,
+    rh: RH,
+    eco2_ppm: C,
+    aqi: AQI,
+    tvoc: TVOC || 0,
+
+    pm1: PM1,
+    pm25: PM25,
+    pm10: PM10,
+
+    air_quality: AirQuality,
+    PM_KPI,
+
+    occupancy: O,
+    season,
+    TCI,
+    HCI,
+    AQI_KPI,
+    OSI,
+    EPS,
+    alert_status: status
+}
+    },
+    url: msg.url,
+    method: "POST"
+};
+
+// ======================================================
+// EMAIL ALERTS
+// ======================================================
+let alertMap = context.get("alertMap") || {};
+
+let alert = alertMap[deviceKey] || {
+    alertStart: null,
+    lastEmailSent: 0
+};
+
+let sendEmail = false;
+
+if (status !== "NORMAL") {
+
+    if (!alert.alertStart) {
+        alert.alertStart = now;
+    }
+
+    if (
+        now - alert.alertStart >= 60000 &&
+        now - alert.lastEmailSent >= 1800000
+    ) {
+        sendEmail = true;
+        alert.lastEmailSent = now;
+    }
+
+} else {
+    alert.alertStart = null;
+}
+
+alertMap[deviceKey] = alert;
+context.set("alertMap", alertMap);
+
+// ======================================================
+// EMAIL OUTPUT
+// ======================================================
+if (sendEmail) {
+
+    let emailMsg = `
+🚨 FACILITY MANAGEMENT ALERT
+
+Classroom: ${classroomNumber}
+Device: ${deviceNumber}
+Status: ${status}
+EPS: ${EPS?.toFixed(2)}
+
+Temperature: ${T_f?.toFixed(1)} °F
+Humidity: ${RH}%
+CO₂: ${C} ppm
+Occupancy: ${O}
+
+Generated: ${new Date(now).toLocaleString()}
+`;
+
+    return [tandemMsg, { payload: emailMsg }];
+}
+
+// ======================================================
+// DEFAULT OUTPUT
+// ======================================================
+return [tandemMsg, null];
