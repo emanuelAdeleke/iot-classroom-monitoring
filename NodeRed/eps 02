@@ -1,0 +1,743 @@
+```javascript
+// ----- DIGITAL TWIN KPI + ALERT + TANDEM + EMAIL SYSTEM -----
+
+let input = msg.payload || {};
+const now = Date.now();
+
+function clean(v) {
+    const n = Number(v);
+    return isNaN(n) ? null : n;
+}
+
+// ======================================================
+// SAFE PARSE
+// ======================================================
+if (typeof input === "string") {
+    try {
+        input = JSON.parse(input);
+    } catch {
+        return null;
+    }
+}
+
+// ======================================================
+// TOPIC PARSE
+// ======================================================
+const topicParts = (msg.topic || "").split('/');
+const classroomNumber = topicParts[1] || "unknown";
+const deviceNumber = topicParts[3] || "device-01";
+const deviceKey = `${classroomNumber}_${deviceNumber}`;
+
+// ======================================================
+// SENSOR VALUES
+// ======================================================
+let T = clean(input.temp_c);
+let RH = clean(input.humidity);
+let C = clean(input.eco2 ?? input.eco2_ppm);
+let AQI = clean(input.aqi);
+
+let TVOC = clean(
+    input.tvoc ??
+    input.tvoc_ppb ??
+    input.tvoc_ppm ??
+    input.voc ??
+    input.TVOC
+);
+
+// ======================================================
+// GET LATEST PM READINGS FROM PM FLOW
+// ======================================================
+let pmData = flow.get("pmData") || {};
+
+let PM1 = clean(pmData.pm1);
+let PM25 = clean(pmData.pm25);
+let PM10 = clean(pmData.pm10);
+
+let PM_KPI = clean(pmData.PM_KPI);
+let AirQuality = pmData.airQuality || "Unknown";
+
+let T_f = (T !== null) ? (T * 9 / 5) + 32 : null;
+
+// ======================================================
+// TANDEM URL MAP
+// ======================================================
+// KEEP YOUR EXISTING urlMap HERE EXACTLY AS YOU CURRENTLY
+// HAVE IT IN NODE-RED.
+//
+// Example structure:
+//
+// const urlMap = {
+//     "016_device-02": "YOUR EXISTING URL",
+//     "017_device-03": "YOUR EXISTING URL",
+//     ...
+// };
+//
+// DO NOT CHANGE YOUR EXISTING URL VALUES.
+
+const urlMap = {
+    // PASTE YOUR EXISTING URL MAP HERE UNCHANGED
+};
+
+msg.url = urlMap[deviceKey];
+msg.method = "POST";
+
+if (!msg.url) {
+    node.warn(`No Tandem URL found for ${deviceKey}`);
+    return null;
+}
+
+// ======================================================
+// OCCUPANCY STORAGE
+// ======================================================
+let occupancyMap = context.get("occupancyMap") || {};
+let O = occupancyMap[deviceKey] || 0;
+
+// ======================================================
+// SENSOR TRANSITION TRACKING
+// ======================================================
+let stateMap = context.get("stateMap") || {};
+
+let state = stateMap[deviceKey] || {
+    lastSensor: null,
+    lastTime: 0,
+    queue: []
+};
+
+const sensor = input.sensor;
+
+if (sensor) {
+
+    if (
+        state.lastSensor !== sensor ||
+        (now - state.lastTime > 1500)
+    ) {
+
+        state.lastSensor = sensor;
+        state.lastTime = now;
+
+        state.queue.push({
+            sensor,
+            time: now
+        });
+
+        if (state.queue.length > 3) {
+            state.queue.shift();
+        }
+
+        if (state.queue.length >= 2) {
+
+            let prev = state.queue[state.queue.length - 2];
+            let curr = state.queue[state.queue.length - 1];
+
+            if (prev.sensor === "A" && curr.sensor === "B") {
+
+                O++;
+                state.queue = [];
+
+                node.status({
+                    fill: "green",
+                    shape: "dot",
+                    text: `${deviceKey} ENTRY (${O})`
+                });
+            }
+
+            else if (prev.sensor === "B" && curr.sensor === "A") {
+
+                O = Math.max(0, O - 1);
+                state.queue = [];
+
+                node.status({
+                    fill: "blue",
+                    shape: "dot",
+                    text: `${deviceKey} EXIT (${O})`
+                });
+            }
+        }
+    }
+}
+
+occupancyMap[deviceKey] = O;
+context.set("occupancyMap", occupancyMap);
+
+stateMap[deviceKey] = state;
+context.set("stateMap", stateMap);
+
+// ======================================================
+// SEASON LOGIC
+// ======================================================
+let month = new Date().getMonth() + 1;
+let season = "neutral";
+
+if ([12, 1, 2].includes(month)) {
+    season = "winter";
+}
+else if ([3, 4, 5].includes(month)) {
+    season = "spring";
+}
+else if ([6, 7, 8].includes(month)) {
+    season = "summer";
+}
+else {
+    season = "fall";
+}
+
+let T_min, T_max;
+
+switch (season) {
+
+    case "winter":
+        T_min = 68;
+        T_max = 75;
+        break;
+
+    case "summer":
+        T_min = 73;
+        T_max = 79;
+        break;
+
+    default:
+        T_min = 70;
+        T_max = 76;
+}
+
+// ======================================================
+// KPI CALCULATIONS
+// ======================================================
+
+// ------------------------------------------------------
+// Temperature Comfort Index
+// ------------------------------------------------------
+
+let TCI = null;
+
+if (T_f !== null) {
+
+    if (T_f < T_min) {
+
+        TCI = Math.max(
+            0,
+            1 - (T_min - T_f) / 7
+        );
+
+    }
+
+    else if (T_f > T_max) {
+
+        TCI = Math.max(
+            0,
+            1 - (T_f - T_max) / 7
+        );
+
+    }
+
+    else {
+
+        TCI = 1;
+    }
+}
+
+// ------------------------------------------------------
+// Humidity Comfort Index
+// ------------------------------------------------------
+
+let RH_opt =
+    season === "winter" ? 40 :
+    season === "summer" ? 55 :
+    50;
+
+let HCI = null;
+
+if (RH !== null) {
+
+    HCI = Math.max(
+        0,
+        1 - Math.abs(RH - RH_opt) / 30
+    );
+}
+
+// ------------------------------------------------------
+// CO2 / Air Quality KPI
+// ------------------------------------------------------
+
+let AQI_KPI = null;
+
+if (C !== null) {
+
+    AQI_KPI = Math.max(
+        0,
+        Math.min(
+            1,
+            (1000 - C) / 500
+        )
+    );
+}
+
+// ------------------------------------------------------
+// Occupancy Score Index
+// ------------------------------------------------------
+
+let OSI = null;
+
+if (O !== null && Number.isFinite(O)) {
+
+    OSI = Math.max(
+        0,
+        1 - (O / 20)
+    );
+}
+
+// ======================================================
+// DYNAMIC EPS CALCULATION
+// ======================================================
+// The EPS uses only KPIs with valid data.
+//
+// Original weights:
+// TCI     = 20%
+// HCI     = 15%
+// AQI_KPI = 20%
+// PM_KPI  = 20%
+// OSI     = 25%
+//
+// If a KPI is missing, its weight is excluded and the
+// remaining available KPI weights are normalized.
+// ======================================================
+
+const KPI_WEIGHTS = {
+
+    TCI: 0.20,
+
+    HCI: 0.15,
+
+    AQI_KPI: 0.20,
+
+    PM_KPI: 0.20,
+
+    OSI: 0.25
+};
+
+const KPI_VALUES = {
+
+    TCI: TCI,
+
+    HCI: HCI,
+
+    AQI_KPI: AQI_KPI,
+
+    PM_KPI: PM_KPI,
+
+    OSI: OSI
+};
+
+let weightedScore = 0;
+
+let totalAvailableWeight = 0;
+
+let availableKPIs = [];
+
+let missingKPIs = [];
+
+// ======================================================
+// CHECK AVAILABLE KPIs
+// ======================================================
+
+for (const key of Object.keys(KPI_WEIGHTS)) {
+
+    const value = KPI_VALUES[key];
+
+    if (
+        value !== null &&
+        value !== undefined &&
+        Number.isFinite(value)
+    ) {
+
+        weightedScore +=
+            KPI_WEIGHTS[key] * value;
+
+        totalAvailableWeight +=
+            KPI_WEIGHTS[key];
+
+        availableKPIs.push(key);
+
+    }
+
+    else {
+
+        missingKPIs.push(key);
+    }
+}
+
+// ======================================================
+// NORMALIZE EPS
+// ======================================================
+
+let EPS = null;
+
+if (totalAvailableWeight > 0) {
+
+    EPS =
+        weightedScore /
+        totalAvailableWeight;
+
+    // Keep EPS between 0 and 1
+    EPS = Math.max(
+        0,
+        Math.min(
+            1,
+            EPS
+        )
+    );
+}
+
+// ======================================================
+// DATA COMPLETENESS
+// ======================================================
+
+let totalKPIs =
+    Object.keys(KPI_WEIGHTS).length;
+
+let kpiCount =
+    availableKPIs.length;
+
+let dataCompleteness =
+    totalKPIs > 0
+        ? kpiCount / totalKPIs
+        : 0;
+
+// ======================================================
+// ALERT STATUS
+// ======================================================
+
+let status = "NO DATA";
+
+if (EPS !== null) {
+
+    if (EPS < 0.2) {
+
+        status = "CRITICAL";
+    }
+
+    else if (EPS < 0.4) {
+
+        status = "WARNING";
+    }
+
+    else {
+
+        status = "NORMAL";
+    }
+}
+
+// ======================================================
+// EPS NODE STATUS
+// ======================================================
+
+if (EPS !== null) {
+
+    node.status({
+
+        fill:
+            status === "CRITICAL"
+                ? "red"
+                : status === "WARNING"
+                    ? "yellow"
+                    : "green",
+
+        shape: "dot",
+
+        text:
+            `EPS ${(EPS * 100).toFixed(1)}% | ` +
+            `${kpiCount}/${totalKPIs} KPIs`
+    });
+}
+
+else {
+
+    node.status({
+
+        fill: "grey",
+
+        shape: "ring",
+
+        text: "EPS: NO DATA"
+    });
+}
+
+// ======================================================
+// RATE LIMIT
+// ======================================================
+
+let trackerMap =
+    context.get("trackerMap") || {};
+
+let tracker =
+    trackerMap[deviceKey] || {
+
+        lastSent: 0,
+
+        lastOccupancy: null,
+
+        lastStatus: null
+    };
+
+let occupancyChanged =
+    tracker.lastOccupancy !== O;
+
+let statusChanged =
+    tracker.lastStatus !== status;
+
+if (
+    !occupancyChanged &&
+    !statusChanged &&
+    (now - tracker.lastSent < 10000)
+) {
+
+    return null;
+}
+
+tracker.lastSent = now;
+
+tracker.lastOccupancy = O;
+
+tracker.lastStatus = status;
+
+trackerMap[deviceKey] = tracker;
+
+context.set(
+    "trackerMap",
+    trackerMap
+);
+
+// ======================================================
+// TANDEM MESSAGE
+// ======================================================
+
+let tandemMsg = {
+
+    payload: {
+
+        device:
+            `classroom${classroomNumber}_${deviceNumber}`,
+
+        timestamp: now,
+
+        telemetry: {
+
+            // -----------------------------
+            // Environmental Measurements
+            // -----------------------------
+
+            temp_c: T,
+
+            temp_f: T_f,
+
+            rh: RH,
+
+            eco2_ppm: C,
+
+            aqi: AQI,
+
+            tvoc: TVOC || 0,
+
+            // -----------------------------
+            // Particulate Matter
+            // -----------------------------
+
+            pm1: PM1,
+
+            pm25: PM25,
+
+            pm10: PM10,
+
+            // -----------------------------
+            // Air Quality
+            // -----------------------------
+
+            air_quality: AirQuality,
+
+            PM_KPI,
+
+            // -----------------------------
+            // Occupancy
+            // -----------------------------
+
+            occupancy: O,
+
+            // -----------------------------
+            // Season
+            // -----------------------------
+
+            season,
+
+            // -----------------------------
+            // Individual KPIs
+            // -----------------------------
+
+            TCI,
+
+            HCI,
+
+            AQI_KPI,
+
+            OSI,
+
+            // -----------------------------
+            // Environmental Performance
+            // -----------------------------
+
+            EPS,
+
+            alert_status: status,
+
+            // -----------------------------
+            // EPS Data Availability
+            // -----------------------------
+
+            available_kpis: availableKPIs,
+
+            missing_kpis: missingKPIs,
+
+            kpi_count: kpiCount,
+
+            total_kpis: totalKPIs,
+
+            data_completeness:
+                dataCompleteness
+        }
+    },
+
+    url: msg.url,
+
+    method: "POST"
+};
+
+// ======================================================
+// EMAIL ALERTS
+// ======================================================
+
+let alertMap =
+    context.get("alertMap") || {};
+
+let alert =
+    alertMap[deviceKey] || {
+
+        alertStart: null,
+
+        lastEmailSent: 0
+    };
+
+let sendEmail = false;
+
+if (status !== "NORMAL" && status !== "NO DATA") {
+
+    if (!alert.alertStart) {
+
+        alert.alertStart = now;
+    }
+
+    if (
+        now - alert.alertStart >= 60000 &&
+        now - alert.lastEmailSent >= 1800000
+    ) {
+
+        sendEmail = true;
+
+        alert.lastEmailSent = now;
+    }
+}
+
+else {
+
+    alert.alertStart = null;
+}
+
+alertMap[deviceKey] = alert;
+
+context.set(
+    "alertMap",
+    alertMap
+);
+
+// ======================================================
+// EMAIL OUTPUT
+// ======================================================
+
+if (sendEmail) {
+
+    let emailMsg = `
+
+🚨 FACILITY MANAGEMENT ALERT
+
+Classroom: ${classroomNumber}
+
+Device: ${deviceNumber}
+
+Status: ${status}
+
+EPS: ${
+    EPS !== null
+        ? EPS.toFixed(2)
+        : "N/A"
+}
+
+Data Completeness:
+${(dataCompleteness * 100).toFixed(0)}%
+
+KPIs Available:
+${availableKPIs.join(", ") || "None"}
+
+KPIs Missing:
+${missingKPIs.join(", ") || "None"}
+
+Temperature:
+${
+    T_f !== null
+        ? T_f.toFixed(1)
+        : "N/A"
+} °F
+
+Humidity:
+${RH !== null ? RH : "N/A"}%
+
+CO₂:
+${C !== null ? C : "N/A"} ppm
+
+Occupancy:
+${O}
+
+Generated:
+${new Date(now).toLocaleString()}
+`;
+
+    return [
+        tandemMsg,
+        { payload: emailMsg }
+    ];
+}
+
+// ======================================================
+// DEFAULT OUTPUT
+// ======================================================
+
+return [
+    tandemMsg,
+    null
+];
+```
+
+**Important:** in the `urlMap` section, paste your existing URL map back in exactly as you currently have it. I intentionally left those values out here because they contain exposed Tandem credentials.
+
+The actual EPS behavior is now:
+
+**5/5 KPIs → EPS calculated with all weights**
+
+**4/5 → EPS calculated from 4 available KPIs**
+
+**3/5 → EPS calculated from 3 available KPIs**
+
+**2/5 → EPS calculated from 2 available KPIs**
+
+**1/5 → EPS calculated from 1 available KPI**
+
+**0/5 → EPS = `null`**
+
+And the payload now tells your future dashboard exactly which KPIs were available and the **data completeness percentage**.
